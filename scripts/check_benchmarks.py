@@ -53,6 +53,17 @@ def parse_args():
         default="benchmark_results.json",
         help="Path to write JSON benchmark summary",
     )
+    parser.add_argument(
+        "--baseline-json",
+        default="benchmarks/baseline.json",
+        help="Path to baseline JSON file for regression comparison",
+    )
+    parser.add_argument(
+        "--max-regression-pct",
+        type=float,
+        default=10.0,
+        help="Maximum allowed regression percentage vs baseline (default: 10.0)",
+    )
     return parser.parse_args()
 
 
@@ -91,11 +102,154 @@ def load_thresholds(thresholds_path: str) -> dict:
     """Load benchmark thresholds from JSON file."""
     path = Path(thresholds_path)
     if not path.exists():
-        print(f"Warning: Thresholds file '{thresholds_path}' not found. Using default thresholds.", file=sys.stderr)
-        return {"thresholds": {}, "default_max_regression_pct": 20.0}
-    
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        raise ValueError(f"Thresholds file '{thresholds_path}' not found")
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            config = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Thresholds file '{thresholds_path}' contains invalid JSON: "
+            f"{exc.msg} (line {exc.lineno}, column {exc.colno})"
+        ) from exc
+
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"Thresholds file '{thresholds_path}' must contain a JSON object"
+        )
+
+    contract = config.get("contract")
+    if not isinstance(contract, str) or not contract.strip():
+        raise ValueError(
+            f"Thresholds file '{thresholds_path}' is missing required field 'contract'"
+        )
+
+    thresholds = config.get("thresholds")
+    if not isinstance(thresholds, dict):
+        raise ValueError(
+            f"Thresholds file '{thresholds_path}' is missing required field "
+            "'thresholds' with an object value"
+        )
+    if not thresholds:
+        raise ValueError(
+            f"Thresholds file '{thresholds_path}' has an empty 'thresholds' entry set"
+        )
+
+    default_regression = config.get("default_max_regression_pct")
+    if default_regression is not None:
+        if (
+            isinstance(default_regression, bool)
+            or not isinstance(default_regression, (int, float))
+            or default_regression < 0
+        ):
+            raise ValueError(
+                f"Thresholds file '{thresholds_path}' field "
+                "'default_max_regression_pct' must be a non-negative number"
+            )
+
+    limit_fields = ("max_time_ns", "max_cpu_insns", "max_mem_bytes")
+    for name, entry in thresholds.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"Thresholds file '{thresholds_path}' contains an invalid entry name"
+            )
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"Threshold entry '{name}' in '{thresholds_path}' must be a JSON object"
+            )
+
+        if not any(field in entry for field in limit_fields):
+            raise ValueError(
+                f"Threshold entry '{name}' in '{thresholds_path}' is missing a "
+                "required limit field (max_time_ns, max_cpu_insns, or max_mem_bytes)"
+            )
+
+        for field in limit_fields:
+            if field not in entry:
+                continue
+            value = entry[field]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value < 0
+            ):
+                raise ValueError(
+                    f"Threshold entry '{name}' field '{field}' in "
+                    f"'{thresholds_path}' must be a non-negative number"
+                )
+
+        max_regression = entry.get("max_regression_pct")
+        if max_regression is not None:
+            if (
+                isinstance(max_regression, bool)
+                or not isinstance(max_regression, (int, float))
+                or max_regression < 0
+            ):
+                raise ValueError(
+                    f"Threshold entry '{name}' field 'max_regression_pct' in "
+                    f"'{thresholds_path}' must be a non-negative number"
+                )
+
+    return config
+
+
+def discover_entrypoints(contract: str) -> list:
+    """Discover state-changing public entrypoints for a contract.
+
+    Parses the contract's Rust sources for `pub fn` definitions inside
+    `#[contractimpl]` blocks and returns their names. Falls back to an empty
+    list if the contract sources cannot be located.
+    """
+    contract_dir = Path("contracts") / contract
+    src_dir = contract_dir / "src"
+    if not src_dir.exists():
+        print(
+            f"Warning: Could not locate sources for contract '{contract}' at '{src_dir}'. "
+            "Skipping entrypoint coverage check.",
+            file=sys.stderr,
+        )
+        return []
+
+    entrypoints = []
+    for rs_file in sorted(src_dir.rglob("*.rs")):
+        try:
+            content = rs_file.read_text(encoding="utf-8")
+        except Exception as e:
+            print(f"Warning: Failed reading {rs_file}: {e}", file=sys.stderr)
+            continue
+
+        in_impl = False
+        depth = 0
+        for line in content.splitlines():
+            stripped = line.strip()
+            if not in_impl:
+                if stripped.startswith("#[contractimpl]"):
+                    in_impl = True
+                    depth = 0
+                continue
+
+            depth += line.count("{") - line.count("}")
+            if depth <= 0 and "{" in line and "}" in line:
+                # Single-line impl block or closing brace on same line.
+                pass
+
+            if stripped.startswith("pub fn "):
+                name = stripped[len("pub fn "):].split("(")[0].strip()
+                if name and name not in entrypoints:
+                    entrypoints.append(name)
+
+            if depth <= 0 and "}" in line:
+                in_impl = False
+
+    return entrypoints
+
+
+def check_entrypoint_coverage(contract: str, config: dict) -> list:
+    """Return entrypoints that are missing from the thresholds configuration."""
+    thresholds = config.get("thresholds", {})
+    entrypoints = discover_entrypoints(contract)
+    missing = [ep for ep in entrypoints if ep not in thresholds]
+    return missing
 
 
 def find_benchmark_results(criterion_dir: Path) -> dict:
@@ -140,6 +294,100 @@ def find_benchmark_results(criterion_dir: Path) -> dict:
                 print(f"Warning: Failed reading {estimates_file}: {e}", file=sys.stderr)
 
     return results
+
+
+def load_baseline(baseline_path: str) -> dict:
+    """Load baseline benchmark data from JSON file.
+
+    Returns the ``benchmarks`` map from the baseline file, or an empty dict if
+    the file is missing or malformed.
+    """
+    path = Path(baseline_path)
+    if not path.exists():
+        print(
+            f"Warning: Baseline file '{baseline_path}' not found. Skipping baseline comparison.",
+            file=sys.stderr,
+        )
+        return {}
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"Warning: Failed reading baseline '{baseline_path}': {e}", file=sys.stderr)
+        return {}
+
+    benchmarks = data.get("benchmarks", {})
+    if not isinstance(benchmarks, dict):
+        print(
+            f"Warning: Baseline '{baseline_path}' has no valid 'benchmarks' map. "
+            "Skipping baseline comparison.",
+            file=sys.stderr,
+        )
+        return {}
+
+    return benchmarks
+
+
+def compare_to_baseline(
+    benchmarks: dict, baseline: dict, default_max_regression_pct: float
+) -> tuple:
+    """Compare current benchmark results against the baseline.
+
+    Returns a tuple of (comparisons, has_regressions) where comparisons is a
+    list of per-entrypoint dicts describing the comparison outcome.
+    """
+    comparisons = []
+    has_regressions = False
+
+    for name, base in baseline.items():
+        base_mean = base.get("mean_ns") if isinstance(base, dict) else None
+        current = benchmarks.get(name)
+        current_mean = current.get("mean_ns") if current else None
+
+        max_reg_pct = default_max_regression_pct
+        if isinstance(base, dict) and base.get("max_regression_pct") is not None:
+            max_reg_pct = base["max_regression_pct"]
+
+        if base_mean is None or current_mean is None:
+            comparisons.append({
+                "name": name,
+                "baseline_ns": base_mean,
+                "current_ns": current_mean,
+                "change_pct": None,
+                "max_reg_pct": max_reg_pct,
+                "status": "SKIPPED",
+                "reason": "Missing baseline or current measurement",
+            })
+            continue
+
+        if base_mean > 0:
+            change_pct = ((current_mean - base_mean) / base_mean) * 100.0
+        else:
+            change_pct = 0.0 if current_mean == 0 else float("inf")
+
+        if change_pct > max_reg_pct:
+            status = "FAILED"
+            has_regressions = True
+            reason = (
+                f"Regression of +{change_pct:.2f}% exceeded baseline limit of "
+                f"+{max_reg_pct:.2f}%"
+            )
+        else:
+            status = "PASSED"
+            reason = f"Within baseline limit of +{max_reg_pct:.2f}%"
+
+        comparisons.append({
+            "name": name,
+            "baseline_ns": base_mean,
+            "current_ns": current_mean,
+            "change_pct": change_pct,
+            "max_reg_pct": max_reg_pct,
+            "status": status,
+            "reason": reason,
+        })
+
+    return comparisons, has_regressions
 
 
 def evaluate_benchmarks(benchmarks: dict, config: dict) -> tuple:
@@ -191,14 +439,25 @@ def evaluate_benchmarks(benchmarks: dict, config: dict) -> tuple:
     return evaluations, has_regressions
 
 
-def generate_reports(evaluations: list, has_regressions: bool, report_md_path: str, report_json_path: str, contract: str):
+def generate_reports(
+    evaluations: list,
+    has_regressions: bool,
+    report_md_path: str,
+    report_json_path: str,
+    contract: str,
+    baseline_comparisons: list = None,
+):
     """Write markdown and JSON reports."""
+    if baseline_comparisons is None:
+        baseline_comparisons = []
+
     # Write JSON report
     with open(report_json_path, "w", encoding="utf-8") as f:
         json.dump({
             "contract": contract,
             "has_regressions": has_regressions,
             "results": evaluations,
+            "baseline_comparisons": baseline_comparisons,
         }, f, indent=2)
 
     # Build Markdown report
@@ -220,6 +479,37 @@ def generate_reports(evaluations: list, has_regressions: bool, report_md_path: s
 
         lines.append(f"| `{name}` | {mean_str} | {limit_str} | {change_str} | {status_icon} |")
 
+    if baseline_comparisons:
+        lines.append("")
+        lines.append("### 📊 Baseline Comparison")
+        lines.append("")
+        lines.append("| Entrypoint | Baseline (Mean) | Current (Mean) | Change | Limit | Status |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        for item in baseline_comparisons:
+            base_str = (
+                format_duration(item["baseline_ns"])
+                if item["baseline_ns"] is not None
+                else "N/A"
+            )
+            cur_str = (
+                format_duration(item["current_ns"])
+                if item["current_ns"] is not None
+                else "N/A"
+            )
+            change_str = (
+                f"{item['change_pct']:+.2f}%"
+                if item["change_pct"] is not None
+                else "N/A"
+            )
+            limit_str = f"+{item['max_reg_pct']:.2f}%"
+            status_icon = "✅ PASS" if item["status"] == "PASSED" else (
+                "❌ FAIL" if item["status"] == "FAILED" else "⚠️ SKIP"
+            )
+            lines.append(
+                f"| `{item['name']}` | {base_str} | {cur_str} | {change_str} | "
+                f"{limit_str} | {status_icon} |"
+            )
+
     if has_regressions:
         lines.append("")
         lines.append("### ⚠️ Regression Details")
@@ -228,6 +518,10 @@ def generate_reports(evaluations: list, has_regressions: bool, report_md_path: s
                 lines.append(f"- **`{item['name']}`**:")
                 for r in item["reasons"]:
                     lines.append(f"  - {r}")
+        for item in baseline_comparisons:
+            if item["status"] == "FAILED":
+                lines.append(f"- **`{item['name']}`** (baseline):")
+                lines.append(f"  - {item['reason']}")
 
     md_content = "\n".join(lines) + "\n"
 
@@ -251,6 +545,12 @@ def generate_reports(evaluations: list, has_regressions: bool, report_md_path: s
 def main():
     args = parse_args()
 
+    try:
+        config = load_thresholds(args.thresholds)
+    except ValueError as exc:
+        print(f"Error: Invalid benchmark thresholds: {exc}", file=sys.stderr)
+        sys.exit(2)
+
     if not args.skip_run:
         run_cargo_bench(args.contract, args.baseline, args.save_baseline)
 
@@ -260,10 +560,53 @@ def main():
     if not benchmarks:
         print("Warning: No benchmark results found in target/criterion.", file=sys.stderr)
 
-    config = load_thresholds(args.thresholds)
     evaluations, has_regressions = evaluate_benchmarks(benchmarks, config)
 
-    generate_reports(evaluations, has_regressions, args.report_md, args.report_json, args.contract)
+    baseline = load_baseline(args.baseline_json)
+    baseline_comparisons, baseline_regressions = compare_to_baseline(
+        benchmarks, baseline, args.max_regression_pct
+    )
+    for item in baseline_comparisons:
+        if item["status"] == "PASSED":
+            print(
+                f"✅ PASS {item['name']}: {item['change_pct']:+.2f}% "
+                f"(limit +{item['max_reg_pct']:.2f}%)"
+            )
+        elif item["status"] == "FAILED":
+            print(
+                f"❌ FAIL {item['name']}: {item['change_pct']:+.2f}% "
+                f"(limit +{item['max_reg_pct']:.2f}%)",
+                file=sys.stderr,
+            )
+        else:
+            print(f"⚠️ SKIP {item['name']}: {item['reason']}", file=sys.stderr)
+
+    if baseline_regressions:
+        has_regressions = True
+
+    missing_entrypoints = check_entrypoint_coverage(args.contract, config)
+    if missing_entrypoints:
+        print(
+            "\n❌ The following state-changing entrypoints are missing from "
+            f"'{args.thresholds}':",
+            file=sys.stderr,
+        )
+        for ep in missing_entrypoints:
+            print(f"  - {ep}", file=sys.stderr)
+        print(
+            "Add threshold entries for these entrypoints so regressions are caught.",
+            file=sys.stderr,
+        )
+        has_regressions = True
+
+    generate_reports(
+        evaluations,
+        has_regressions,
+        args.report_md,
+        args.report_json,
+        args.contract,
+        baseline_comparisons,
+    )
 
     if has_regressions:
         print("\n❌ Performance regression detected! CI benchmark check failed.", file=sys.stderr)

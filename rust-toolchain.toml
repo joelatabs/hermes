@@ -1,4 +1,20 @@
+# Rust toolchain configuration for deterministic, reproducible CI builds
+# 
+# Pinning to a specific nightly snapshot ensures that:
+# 1. CI behavior is deterministic across runs and machines
+# 2. Failures are reproducible and surfaced clearly
+# 3. WASM target compilation is consistent
+#
+# To update the toolchain snapshot, modify the channel value below and run:
+#   rustup update
+#   cargo test  (verify locally before committing)
+#
+# When updating, test against both native and WASM targets:
+#   cargo build --lib
+#   cargo build --lib --target wasm32-unknown-unknown
+
 [toolchain]
-channel = "nightly"
+channel = "nightly-2024-12-17"
 profile = "minimal"
-components = ["rustfmt"]
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

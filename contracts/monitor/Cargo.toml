@@ -3,7 +3,7 @@ name = "monitor"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Per-account state-cap monitor contract for Predictify"
+description = "Per-account state-cap monitor contract for Hermes"
 
 [lib]
 crate-type = ["lib", "cdylib"]
@@ -26,3 +26,7 @@ path = "tests/auth_boundary.rs"
 [[test]]
 name = "err_stab"
 path = "tests/err_stab.rs"
+
+[[test]]
+name = "sequence_replay"
+path = "tests/sequence_replay.rs"

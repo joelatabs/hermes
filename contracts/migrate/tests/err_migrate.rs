@@ -5,8 +5,8 @@
 //! Validates that `migrate_error_data` correctly guards preconditions,
 //! applies version bumps, and rejects invalid inputs.
 
-use migrate::{ContractError, MigrateContract, MigrateContractClient};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use migrate::{validate_migration_manifest, ContractError, MigrationRecord, MigrateContract, MigrateContractClient};
+use soroban_sdk::{testutils::Address as _, Address, BytesN, Env};
 
 /// Deploy and initialise a fresh migrate contract.
 struct Fixture {
@@ -172,4 +172,213 @@ fn state_not_changed_on_invalid_target() {
 
     let _ = f.client.try_migrate_error_data(&f.admin, &4, &1);
     assert_eq!(f.client.current_version(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Happy path: Comprehensive state verification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn migration_preserves_admin_and_updates_version() {
+    let f = Fixture::new(1);
+
+    assert_eq!(f.client.admin(), Ok(f.admin.clone()), "admin should be set");
+    assert_eq!(f.client.current_version(), 1, "initial version should be 1");
+
+    // Perform migration
+    assert_eq!(
+        f.client.try_migrate_error_data(&f.admin, &1, &3),
+        Ok(Ok(())),
+        "migration from 1→3 should succeed"
+    );
+
+    // Verify post-migration state
+    assert_eq!(
+        f.client.current_version(),
+        3,
+        "stored version must be updated to 3"
+    );
+    assert_eq!(
+        f.client.admin(),
+        Ok(f.admin.clone()),
+        "admin must remain unchanged after migration"
+    );
+}
+
+#[test]
+fn multiple_sequential_migrations_preserve_invariants() {
+    let f = Fixture::new(1);
+
+    // First migration: 1 → 2
+    assert_eq!(f.client.try_migrate_error_data(&f.admin, &1, &2), Ok(Ok(())));
+    assert_eq!(f.client.current_version(), 2);
+    assert_eq!(f.client.admin(), Ok(f.admin.clone()));
+
+    // Second migration: 2 → 3
+    assert_eq!(f.client.try_migrate_error_data(&f.admin, &2, &3), Ok(Ok(())));
+    assert_eq!(f.client.current_version(), 3);
+    assert_eq!(f.client.admin(), Ok(f.admin.clone()));
+
+    // Third migration: 3 → 5
+    assert_eq!(f.client.try_migrate_error_data(&f.admin, &3, &5), Ok(Ok(())));
+    assert_eq!(f.client.current_version(), 5);
+    assert_eq!(f.client.admin(), Ok(f.admin.clone()));
+}
+
+// ---------------------------------------------------------------------------
+// Migration Manifest Schema Validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn valid_migration_record_passes_validation() {
+    let env = Env::default();
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 2,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+
+    assert_eq!(validate_migration_manifest(&record), Ok(()));
+}
+
+#[test]
+fn manifest_validation_rejects_zero_from_version() {
+    let env = Env::default();
+    let record = MigrationRecord {
+        from_version: 0,
+        to_version: 1,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "from_version=0 must be rejected"
+    );
+}
+
+#[test]
+fn manifest_validation_rejects_zero_to_version() {
+    let env = Env::default();
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 0,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "to_version=0 must be rejected"
+    );
+}
+
+#[test]
+fn manifest_validation_rejects_non_increasing_versions() {
+    let env = Env::default();
+
+    // Test equal versions
+    let record = MigrationRecord {
+        from_version: 5,
+        to_version: 5,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "to_version=from_version must be rejected"
+    );
+
+    // Test decreasing versions
+    let record = MigrationRecord {
+        from_version: 10,
+        to_version: 5,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "to_version<from_version must be rejected"
+    );
+}
+
+#[test]
+fn manifest_validation_rejects_zero_timestamp() {
+    let env = Env::default();
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 2,
+        timestamp: 0,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "timestamp=0 must be rejected"
+    );
+}
+
+#[test]
+fn manifest_validation_accepts_boundary_versions() {
+    let env = Env::default();
+
+    // Minimum valid progression: 1 -> 2 with minimum timestamp
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 2,
+        timestamp: 1,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[0u8; 32]),
+    };
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Ok(()),
+        "minimum valid progression (1->2, ts=1) must pass"
+    );
+
+    // Maximum boundary: near u32::MAX versions
+    let record = MigrationRecord {
+        from_version: u32::MAX - 1,
+        to_version: u32::MAX,
+        timestamp: u64::MAX,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[255u8; 32]),
+    };
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Ok(()),
+        "maximum boundary (u32::MAX-1 -> u32::MAX, ts=u64::MAX) must pass"
+    );
+}
+
+#[test]
+fn manifest_validation_error_propagates_correctly() {
+    let env = Env::default();
+
+    // Create a manifest with multiple violations (only first is detected)
+    let record = MigrationRecord {
+        from_version: 0,
+        to_version: 0,
+        timestamp: 0,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[0u8; 32]),
+    };
+
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "manifest with multiple violations must reject with appropriate error"
+    );
 }

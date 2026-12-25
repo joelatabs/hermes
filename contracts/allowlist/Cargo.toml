@@ -30,3 +30,7 @@ path = "tests/err_stab.rs"
 [[test]]
 name = "proptest"
 path = "tests/proptest.rs"
+
+[[test]]
+name = "mutation_safety"
+path = "tests/mutation_safety.rs"

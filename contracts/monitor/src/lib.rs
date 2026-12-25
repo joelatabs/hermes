@@ -1,7 +1,7 @@
 //! # Monitor contract — per-account state caps
 //!
 //! The Monitor contract enforces **per-account hard caps** on three classes
-//! of on-chain activity within the Predictify platform:
+//! of on-chain activity within the Hermes platform:
 //!
 //! | Resource        | Default cap | Storage type   |
 //! |-----------------|-------------|----------------|
@@ -55,7 +55,7 @@ use soroban_sdk::{contract, contractimpl, Address, Env, Symbol};
 
 /// The Monitor contract.
 ///
-/// Deploy this contract alongside the core Predictify contracts to enforce
+/// Deploy this contract alongside the core Hermes contracts to enforce
 /// per-account state caps on bets, positions, and subscriptions.
 #[contract]
 pub struct MonitorContract;
@@ -290,13 +290,16 @@ impl MonitorContract {
     // Read-only queries
     // -----------------------------------------------------------------------
 
-    /// Return the current state counts for `user`.
+    /// Return the current state counts for `user`, or `None` if the account
+    /// has never interacted with this contract.
     ///
     /// No authentication required; counts are public ledger state.
     ///
-    /// Returns an [`AccountState`] with all counts as zero if the user has no
-    /// recorded activity.
-    pub fn get_account_state(env: Env, user: Address) -> AccountState {
+    /// Returns `None` for accounts that have never called `record_bet`,
+    /// `record_position`, or `record_subscription`.  Returns `Some` once any
+    /// of those entrypoints has been called at least once, even if all
+    /// counters have subsequently been decremented back to zero.
+    pub fn get_account_state(env: Env, user: Address) -> Option<AccountState> {
         limits::load_account_state(&env, &user)
     }
 

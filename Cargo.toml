@@ -8,11 +8,11 @@ members = [
   "crates/hermes-errors",
   "crates/hermes-codegen",
   "contracts/*",
-  "contracts/predictify-hybrid/fuzz",
+  "contracts/hermes/fuzz",
   "contracts/disputes/fuzz",
   "contracts/resolution/fuzz",
-  "contracts/auction",
-  "contracts/analytics",
+  "contracts/fees/fuzz",
+  "contracts/validators/fuzz",
 ]
 exclude = []
 
@@ -20,6 +20,7 @@ exclude = []
 soroban-sdk = "22.0.0"
 ethnum = "1.5.3"
 criterion = "0.5"
+serde_json = "1"
 
 [profile.release]
 opt-level = "z"

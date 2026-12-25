@@ -43,6 +43,8 @@ name = "analytics"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "hermes-codegen",
+ "hermes-errors",
  "soroban-sdk",
 ]
 
@@ -235,7 +237,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 name = "betting"
 version = "0.0.0"
 dependencies = [
- "predictify-hybrid",
+ "hermes",
  "proptest",
  "soroban-sdk",
 ]
@@ -718,7 +720,7 @@ dependencies = [
 name = "disputes"
 version = "0.0.0"
 dependencies = [
- "predictify-hybrid",
+ "hermes",
  "soroban-sdk",
 ]
 
@@ -728,7 +730,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "libfuzzer-sys",
- "predictify-hybrid",
+ "hermes",
  "soroban-sdk",
 ]
 
@@ -844,6 +846,15 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "fees"
 version = "0.0.0"
 dependencies = [
+ "soroban-sdk",
+]
+
+[[package]]
+name = "fees-fuzz"
+version = "0.0.0"
+dependencies = [
+ "fees",
+ "libfuzzer-sys",
  "soroban-sdk",
 ]
 
@@ -1440,7 +1451,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "predictify-hybrid"
+name = "hermes"
 version = "0.0.0"
 dependencies = [
  "ethnum",
@@ -1450,12 +1461,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "predictify-hybrid-fuzz"
+name = "hermes-fuzz"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
  "libfuzzer-sys",
- "predictify-hybrid",
+ "hermes",
  "soroban-sdk",
 ]
 
@@ -1682,6 +1693,7 @@ name = "resolution"
 version = "0.0.0"
 dependencies = [
  "markets",
+ "serde_json",
  "soroban-sdk",
 ]
 
@@ -1691,7 +1703,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "libfuzzer-sys",
- "predictify-hybrid",
+ "hermes",
  "soroban-sdk",
 ]
 
@@ -2327,6 +2339,15 @@ name = "validators"
 version = "0.1.0"
 dependencies = [
  "soroban-sdk",
+]
+
+[[package]]
+name = "validators-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "soroban-sdk",
+ "validators",
 ]
 
 [[package]]

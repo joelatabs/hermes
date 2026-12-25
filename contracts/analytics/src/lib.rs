@@ -26,6 +26,10 @@ use soroban_sdk::{
     contract, contractimpl, symbol_short, Address, Env, Symbol, Vec,
 };
 
+/// Maximum distance between a supplied metric timestamp and ledger time.
+/// Adjust this deployment constant when the expected ingestion delay changes.
+const MAX_TIMESTAMP_DRIFT_SECONDS: u64 = 86_400;
+
 #[contract]
 pub struct Analytics;
 
@@ -122,6 +126,14 @@ impl Analytics {
     }
 
     /// Record a metric data point at a specific timestamp.
+    ///
+    /// The supplied timestamp must be within [`MAX_TIMESTAMP_DRIFT_SECONDS`] of
+    /// the current ledger time; timestamps outside that window are rejected with
+    /// [`ContractError::ValueOutOfRange`].
+    ///
+    /// Timestamps must be monotonically non-decreasing (each new timestamp must be
+    /// greater than or equal to the previous recorded timestamp). Violations are
+    /// rejected with [`ContractError::InvalidState`].
     pub fn record_metric_at(
         env: Env,
         metric: Symbol,
@@ -129,6 +141,11 @@ impl Analytics {
         timestamp: u64,
     ) -> Result<u64, ContractError> {
         Self::assert_not_paused(&env)?;
+
+        let current_timestamp = env.ledger().timestamp();
+        if timestamp.abs_diff(current_timestamp) > MAX_TIMESTAMP_DRIFT_SECONDS {
+            return Err(ContractError::ValueOutOfRange);
+        }
 
         let key = DataKey::MetricPoints(metric.clone());
         let summary_key = DataKey::MetricSummary(metric.clone());
@@ -154,6 +171,14 @@ impl Analytics {
     }
 
     /// Record a market-specific metric data point at a specific timestamp.
+    ///
+    /// The supplied timestamp must be within [`MAX_TIMESTAMP_DRIFT_SECONDS`] of
+    /// the current ledger time; timestamps outside that window are rejected with
+    /// [`ContractError::ValueOutOfRange`].
+    ///
+    /// Timestamps must be monotonically non-decreasing (each new timestamp must be
+    /// greater than or equal to the previous recorded timestamp). Violations are
+    /// rejected with [`ContractError::InvalidState`].
     pub fn record_market_metric_at(
         env: Env,
         market_id: Symbol,
@@ -162,6 +187,11 @@ impl Analytics {
         timestamp: u64,
     ) -> Result<u64, ContractError> {
         Self::assert_not_paused(&env)?;
+
+        let current_timestamp = env.ledger().timestamp();
+        if timestamp.abs_diff(current_timestamp) > MAX_TIMESTAMP_DRIFT_SECONDS {
+            return Err(ContractError::ValueOutOfRange);
+        }
 
         let key = DataKey::MarketMetricPoints(market_id.clone(), metric.clone());
         let summary_key = DataKey::MarketMetricSummary(market_id.clone(), metric.clone());
@@ -309,12 +339,21 @@ impl Analytics {
     }
 
     pub fn percentile(_env: Env, values: Vec<u64>, pct: u32) -> u64 {
-        if values.is_empty() {
+        let len = values.len();
+        if len == 0 {
             return 0;
         }
         let mut sorted = values.clone();
-        sorted.sort();
-        let idx = ((pct as usize) * (sorted.len() - 1)) / 100;
+        for i in 1..len {
+            let key = sorted.get(i).unwrap();
+            let mut j = i;
+            while j > 0 && sorted.get(j - 1).unwrap() > key {
+                sorted.set(j, sorted.get(j - 1).unwrap());
+                j -= 1;
+            }
+            sorted.set(j, key);
+        }
+        let idx = (pct * (len - 1)) / 100;
         sorted.get(idx).unwrap_or(0)
     }
 
@@ -361,6 +400,23 @@ impl Analytics {
         Ok(())
     }
 
+    /// Atomically checks capacity and writes a new data point.
+    ///
+    /// # Ordering guarantee
+    ///
+    /// The `StoreFull` check reads the persisted `total_count` from the
+    /// `MetricSummary` and returns an error **before** any storage write
+    /// occurs.  This prevents the store from ever exceeding `max_capacity`:
+    /// the N-th call fills the stream to exactly `max_capacity`, and the
+    /// (N+1)-th call returns `StoreFull` with the stream state unchanged.
+    ///
+    /// # Monotonicity guarantee
+    ///
+    /// Each new timestamp must be greater than or equal to the timestamp of
+    /// the previously recorded point. The check is performed by comparing
+    /// against `latest_timestamp` in the `MetricSummary` **before** any
+    /// storage write, ensuring that any timestamp violation is rejected with
+    /// the stream state unchanged.
     fn store_point(
         env: &Env,
         points_key: &DataKey,
@@ -374,20 +430,34 @@ impl Analytics {
             .get(&DataKey::MaxCapacity)
             .unwrap_or(storage::DEFAULT_MAX_CAPACITY);
 
-        let mut points: Vec<DataPoint> = env
-            .storage()
-            .persistent()
-            .get(points_key)
-            .unwrap_or_else(|| Vec::new(env));
-
+        // Load the current summary and derive the committed point count.
+        // This read happens before any write, so the check is an accurate
+        // pre-condition: if it passes, we know there is room for one more point.
         let summary = env
             .storage()
             .persistent()
             .get::<DataKey, MetricSummary>(summary_key);
         let current_count = summary.as_ref().map(|s| s.total_count).unwrap_or(0);
+
+        // Capacity guard: must come before any storage mutation.
         if current_count >= max_capacity {
             return Err(ContractError::StoreFull);
         }
+
+        // Monotonicity guard: check that the new timestamp is >= the latest timestamp.
+        // This is performed before any storage write to ensure atomicity.
+        if let Some(s) = summary.as_ref() {
+            if timestamp < s.latest_timestamp {
+                return Err(ContractError::InvalidState);
+            }
+        }
+
+        // All checks passed — perform the writes.
+        let mut points: Vec<DataPoint> = env
+            .storage()
+            .persistent()
+            .get(points_key)
+            .unwrap_or_else(|| Vec::new(env));
 
         let next_summary = if let Some(mut s) = summary {
             s.total_count = s

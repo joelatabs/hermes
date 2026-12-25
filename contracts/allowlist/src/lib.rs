@@ -51,12 +51,12 @@ use soroban_sdk::{
 
 /// Minimum remaining ledgers before an allowlist entry is bumped on read.
 const ALLOWLIST_TTL_THRESHOLD: u32 = 100_000;
-/// Extended TTL ledgers for allowlist entries.
-const ALLOWLIST_TTL_TO: u32 = 518_400;
 /// Minimum remaining ledgers before the contract instance TTL is bumped.
 const INSTANCE_TTL_THRESHOLD: u32 = 100_000;
-/// Extended TTL ledgers for the contract instance.
-const INSTANCE_TTL_TO: u32 = 518_400;
+/// Target TTL ledgers for contract persistent entries and instance storage.
+const CONTRACT_TTL_LEDGERS: u32 = 518_400;
+/// Maximum number of entries accepted by a batch mutation or page query.
+pub const MAX_BATCH_SIZE: u32 = 50;
 
 // ---------------------------------------------------------------------------
 // Storage keys
@@ -116,19 +116,19 @@ impl AllowlistContract {
         env.storage().persistent().set(&DataKey::Initialized, &true);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Initialized, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+            .extend_ttl(&DataKey::Initialized, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
 
         env.storage().persistent().set(&DataKey::Admin, &admin);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Admin, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+            .extend_ttl(&DataKey::Admin, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
 
         env.storage()
             .persistent()
             .set(&DataKey::AllowlistRegistry, &Vec::<Symbol>::new(&env));
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+            .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
 
         // Keep instance storage synchronized for backward compatibility
         env.storage().instance().set(&DataKey::Initialized, &true);
@@ -187,7 +187,7 @@ impl AllowlistContract {
                 .set(&DataKey::AllowlistRegistry, &registry);
             env.storage()
                 .persistent()
-                .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+                .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
         }
 
         events::emit_allowlist_created(&env, &admin, &allowlist_id);
@@ -207,6 +207,7 @@ impl AllowlistContract {
     /// - [`AllowlistError::NotInitialized`] if contract not initialized.
     /// - [`AllowlistError::Unauthorized`] if caller is not the admin.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    /// - [`AllowlistError::AllowlistExpired`] if its storage entry expired.
     /// - [`AllowlistError::AddressAlreadyInAllowlist`] if the address is already present.
     pub fn add_address(
         env: Env,
@@ -245,6 +246,7 @@ impl AllowlistContract {
     /// - [`AllowlistError::NotInitialized`] if contract not initialized.
     /// - [`AllowlistError::Unauthorized`] if caller is not the admin.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    /// - [`AllowlistError::AllowlistExpired`] if its storage entry expired.
     /// - [`AllowlistError::AddressNotInAllowlist`] if the address is not present.
     pub fn remove_address(
         env: Env,
@@ -290,6 +292,8 @@ impl AllowlistContract {
     /// - [`AllowlistError::NotInitialized`] if contract not initialized.
     /// - [`AllowlistError::Unauthorized`] if caller is not the admin.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    /// - [`AllowlistError::AllowlistExpired`] if its storage entry expired.
+    /// - [`AllowlistError::InvalidInput`] if the batch exceeds [`MAX_BATCH_SIZE`].
     pub fn add_addresses(
         env: Env,
         admin: Address,
@@ -301,16 +305,24 @@ impl AllowlistContract {
         Self::require_initialized(&env)?;
         Self::require_admin(&env, &admin)?;
 
+        if addresses.len() > MAX_BATCH_SIZE {
+            return Err(AllowlistError::InvalidInput);
+        }
+
         let mut addrs = Self::load_allowlist(&env, &allowlist_id)?;
+        let mut added = Vec::<Address>::new(&env);
 
         for addr in addresses.iter() {
             if !addrs.contains(&addr) {
                 addrs.push_back(addr.clone());
-                events::emit_allowlist_address_added(&env, &admin, &allowlist_id, &addr);
+                added.push_back(addr);
             }
         }
 
         Self::save_allowlist(&env, &allowlist_id, &addrs);
+        if added.len() > 0 {
+            events::emit_allowlist_addresses_added(&env, &admin, &allowlist_id, &added);
+        }
 
         Ok(())
     }
@@ -329,6 +341,8 @@ impl AllowlistContract {
     /// - [`AllowlistError::NotInitialized`] if contract not initialized.
     /// - [`AllowlistError::Unauthorized`] if caller is not the admin.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    /// - [`AllowlistError::AllowlistExpired`] if its storage entry expired.
+    /// - [`AllowlistError::InvalidInput`] if the batch exceeds [`MAX_BATCH_SIZE`].
     pub fn remove_addresses(
         env: Env,
         admin: Address,
@@ -339,6 +353,10 @@ impl AllowlistContract {
         admin.require_auth();
         Self::require_initialized(&env)?;
         Self::require_admin(&env, &admin)?;
+
+        if addresses.len() > MAX_BATCH_SIZE {
+            return Err(AllowlistError::InvalidInput);
+        }
 
         let addrs = Self::load_allowlist(&env, &allowlist_id)?;
 
@@ -360,6 +378,9 @@ impl AllowlistContract {
     /// Remove all addresses from an allowlist.
     ///
     /// Emits an `alist_cleared` event with the count of removed addresses.
+    /// This event is authoritative: indexers must treat it as removing every
+    /// address from the allowlist at the event timestamp. Individual
+    /// `alist_addr_rem` events are not emitted for this operation.
     ///
     /// # Authorization
     /// The `admin` must authenticate via `require_auth()` and be the
@@ -369,6 +390,7 @@ impl AllowlistContract {
     /// - [`AllowlistError::NotInitialized`] if contract not initialized.
     /// - [`AllowlistError::Unauthorized`] if caller is not the admin.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    /// - [`AllowlistError::AllowlistExpired`] if its storage entry expired.
     pub fn clear_allowlist(
         env: Env,
         admin: Address,
@@ -405,6 +427,7 @@ impl AllowlistContract {
     /// - [`AllowlistError::NotInitialized`] if contract not initialized.
     /// - [`AllowlistError::Unauthorized`] if caller is not the admin.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    /// - [`AllowlistError::AllowlistExpired`] if its storage entry expired.
     pub fn delete_allowlist(
         env: Env,
         admin: Address,
@@ -441,7 +464,7 @@ impl AllowlistContract {
             .set(&DataKey::AllowlistRegistry, &filtered);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+            .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
 
         events::emit_allowlist_deleted(&env, &admin, &allowlist_id, count);
 
@@ -479,7 +502,7 @@ impl AllowlistContract {
             .set(&DataKey::Admin, &new_admin);
         env.storage()
             .persistent()
-            .extend_ttl(&DataKey::Admin, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+            .extend_ttl(&DataKey::Admin, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
 
         env.storage()
             .instance()
@@ -514,6 +537,8 @@ impl AllowlistContract {
     /// `allowlist_id`.
     ///
     /// # Errors
+    /// - [`AllowlistError::AllowlistExpired`] if the allowlist's storage entry
+    ///   expired while its ID remains registered.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
     pub fn is_allowed(env: Env, allowlist_id: Symbol, address: Address) -> Result<bool, AllowlistError> {
         Self::bump_instance_ttl(&env);
@@ -530,6 +555,8 @@ impl AllowlistContract {
     /// `is_allowed` once per address.
     ///
     /// # Errors
+    /// - [`AllowlistError::AllowlistExpired`] if the allowlist's storage entry
+    ///   expired while its ID remains registered.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
     pub fn batch_is_allowed(
         env: Env,
@@ -548,24 +575,66 @@ impl AllowlistContract {
     /// Return all addresses in the allowlist identified by `allowlist_id`.
     ///
     /// # Errors
+    /// - [`AllowlistError::AllowlistExpired`] if the allowlist's storage entry
+    ///   expired while its ID remains registered.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
     pub fn get_allowlist(env: Env, allowlist_id: Symbol) -> Result<Vec<Address>, AllowlistError> {
         Self::bump_instance_ttl(&env);
         Self::load_allowlist(&env, &allowlist_id)
     }
 
+    /// Export every address in the allowlist identified by `allowlist_id`.
+    ///
+    /// # Errors
+    /// - [`AllowlistError::AllowlistExpired`] if the allowlist's storage entry
+    ///   expired while its ID remains registered.
+    /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    pub fn export_allowlist(
+        env: Env,
+        allowlist_id: Symbol,
+    ) -> Result<Vec<Address>, AllowlistError> {
+        Self::bump_instance_ttl(&env);
+        Self::load_allowlist(&env, &allowlist_id)
+    }
+
+    /// Return a bounded page of addresses from an allowlist.
+    ///
+    /// `start` is a zero-based offset. `limit` must be between 1 and
+    /// [`MAX_BATCH_SIZE`] inclusive.
+    ///
+    /// # Errors
+    /// - [`AllowlistError::InvalidInput`] if `limit` is zero or exceeds the
+    ///   maximum page size.
+    /// - [`AllowlistError::AllowlistExpired`] if the allowlist's storage entry
+    ///   expired while its ID remains registered.
+    /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
+    pub fn get_allowlist_page(
+        env: Env,
+        allowlist_id: Symbol,
+        start: u32,
+        limit: u32,
+    ) -> Result<Vec<Address>, AllowlistError> {
+        Self::bump_instance_ttl(&env);
+        if limit == 0 || limit > MAX_BATCH_SIZE {
+            return Err(AllowlistError::InvalidInput);
+        }
+
+        let addrs = Self::load_allowlist(&env, &allowlist_id)?;
+        let end = start.saturating_add(limit).min(addrs.len());
+        let mut page = Vec::new(&env);
+        let mut index = start;
+        while index < end {
+            let address = addrs.get(index).ok_or(AllowlistError::InvalidInput)?;
+            page.push_back(address);
+            index += 1;
+        }
+        Ok(page)
+    }
+
     /// Return all registered allowlist IDs.
     pub fn list_allowlists(env: Env) -> Vec<Symbol> {
         Self::bump_instance_ttl(&env);
-        if env.storage().persistent().has(&DataKey::AllowlistRegistry) {
-            env.storage()
-                .persistent()
-                .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
-        }
-        env.storage()
-            .persistent()
-            .get(&DataKey::AllowlistRegistry)
-            .unwrap_or_else(|| Vec::new(&env))
+        Self::load_registry(&env)
     }
 
     // =======================================================================
@@ -577,7 +646,7 @@ impl AllowlistContract {
     fn bump_instance_ttl(env: &Env) {
         env.storage()
             .instance()
-            .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_TO);
+            .extend_ttl(INSTANCE_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
     }
 
     /// Check if the contract is initialized, extending TTL if stored in persistent storage.
@@ -585,7 +654,7 @@ impl AllowlistContract {
         if env.storage().persistent().has(&DataKey::Initialized) {
             env.storage()
                 .persistent()
-                .extend_ttl(&DataKey::Initialized, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+                .extend_ttl(&DataKey::Initialized, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
             true
         } else {
             env.storage().instance().has(&DataKey::Initialized)
@@ -597,7 +666,7 @@ impl AllowlistContract {
         if env.storage().persistent().has(&DataKey::Admin) {
             env.storage()
                 .persistent()
-                .extend_ttl(&DataKey::Admin, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+                .extend_ttl(&DataKey::Admin, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
             env.storage().persistent().get(&DataKey::Admin)
         } else {
             env.storage().instance().get(&DataKey::Admin)
@@ -624,13 +693,36 @@ impl AllowlistContract {
     /// Load an allowlist's address vector from storage.
     ///
     /// # Errors
+    /// - [`AllowlistError::AllowlistExpired`] if the allowlist's storage entry
+    ///   expired while its ID remains registered.
     /// - [`AllowlistError::AllowlistNotFound`] if the allowlist does not exist.
     fn load_allowlist(env: &Env, allowlist_id: &Symbol) -> Result<Vec<Address>, AllowlistError> {
         let key = allowlist_storage_key(env, allowlist_id);
+        if let Some(addrs) = env.storage().persistent().get(&key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
+            return Ok(addrs);
+        }
+
+        if Self::load_registry(env).contains(allowlist_id) {
+            Err(AllowlistError::AllowlistExpired)
+        } else {
+            Err(AllowlistError::AllowlistNotFound)
+        }
+    }
+
+    /// Load the allowlist registry and extend its TTL when present.
+    fn load_registry(env: &Env) -> Vec<Symbol> {
+        if env.storage().persistent().has(&DataKey::AllowlistRegistry) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&DataKey::AllowlistRegistry, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
+        }
         env.storage()
             .persistent()
-            .get(&key)
-            .ok_or(AllowlistError::AllowlistNotFound)
+            .get(&DataKey::AllowlistRegistry)
+            .unwrap_or_else(|| Vec::new(env))
     }
 
     /// Persist an allowlist's address vector and extend its TTL.
@@ -640,6 +732,6 @@ impl AllowlistContract {
         // Extend TTL so the allowlist record does not expire prematurely.
         env.storage()
             .persistent()
-            .extend_ttl(&key, ALLOWLIST_TTL_THRESHOLD, ALLOWLIST_TTL_TO);
+            .extend_ttl(&key, ALLOWLIST_TTL_THRESHOLD, CONTRACT_TTL_LEDGERS);
     }
 }

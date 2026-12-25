@@ -1,5 +1,13 @@
 #!/bin/bash
+# Purpose: build contract WASM and enforce the configured upload-size budget.
+# This script is intentionally separate from verify_contract_sync.sh: it checks
+# local artifact size, while verify_contract_sync.sh compares local and deployed bytecode.
+# Set WASM_SIZE_BUDGET to use a stricter threshold than the network maximum.
 set -e
+
+# Purpose:
+#   Builds WASM artifacts and enforces the configured upload-size budget.
+#   Unlike verify_contract_sync.sh, it does not compare deployed bytecode.
 
 # Strict error handling: exit on any error or undefined variable
 set -u

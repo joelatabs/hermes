@@ -5,6 +5,19 @@
 
 use soroban_sdk::{Address, Env, Symbol};
 
+/// Publish a `report_submitted` event.
+///
+/// Emitted after a report has been stored and indexed by its market.
+pub fn emit_report_submitted(env: &Env, market_id: u32, report_id: u32, reporter: &Address) {
+    let topics = (
+        Symbol::new(env, "report_submitted"),
+        market_id,
+        report_id,
+        reporter,
+    );
+    env.events().publish(topics, ());
+}
+
 /// Publish a `reporting_paused` event.
 ///
 /// Emitted by [`ReportingContract::pause_reporting`](crate::ReportingContract::pause_reporting)

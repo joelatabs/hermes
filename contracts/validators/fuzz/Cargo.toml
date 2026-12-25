@@ -1,0 +1,21 @@
+[package]
+name = "validators-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata.cargo-fuzz]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+soroban-sdk = { workspace = true, features = ["testutils"] }
+validators = { path = ".." }
+
+[[bin]]
+name = "registration_rotation"
+path = "targets/registration_rotation.rs"
+
+[[bin]]
+name = "main"
+path = "targets/main.rs"

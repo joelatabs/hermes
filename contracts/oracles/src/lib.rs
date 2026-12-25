@@ -1,10 +1,11 @@
 #![no_std]
 
-//! Predictify oracle registry contract.
+//! Hermes oracle registry contract.
 //!
 //! # Entrypoints
 //!
 //! ## State-changing (require admin `require_auth`)
+//! - [`OraclesContract::initialize`] — configure the price staleness threshold
 //! - [`OraclesContract::add_oracle`] — register an oracle address
 //! - [`OraclesContract::remove_oracle`] — deregister an oracle address
 //!
@@ -13,28 +14,33 @@
 //! - [`OraclesContract::version`] — contract version number
 //! - [`OraclesContract::list_oracles`] — enumerate registered oracles
 //! - [`OraclesContract::get_price`] — fetch a raw price from an oracle
+//! - [`OraclesContract::get_median_price`] — aggregate registered oracle prices
 //! - [`OraclesContract::get_price_data`] — fetch full price data from an oracle
-//! - [`OraclesContract::is_oracle_healthy`] — check if an oracle is live
+//! - [`OraclesContract::is_oracle_healthy`] — check liveness and price freshness
 //! - [`OraclesContract::check_oracle_health`] — check liveness and feed readiness
 //! - [`OraclesContract::submit_market_result`] — submit an authenticated market result
 //! - [`OraclesContract::get_result`] — return a unanimous submitted market result
+
+extern crate alloc;
 
 pub mod views;
 
 pub use views::CapabilityFlag;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, IntoVal, Map,
-    String, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, IntoVal,
+    String, Symbol, Vec,
 };
 
 /// Persistent storage key for the oracle address list.
 #[contracttype]
 pub enum DataKey {
+    /// Stores the address that initialized the contract.
+    Admin,
     /// Stores `Vec<Address>` — the ordered list of registered oracle addresses.
     OracleList,
-    /// Stores a registered oracle's submitted winning outcome indices.
-    MarketResult(u32, Address),
+    /// Stores a market outcome `String` for the `(market_id, oracle_address)` pair.
+    MarketResult(Symbol, Address),
 }
 
 /// Price data returned by `get_price_data`.
@@ -56,7 +62,7 @@ pub struct OraclePriceData {
 #[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(u32)]
 pub enum Error {
-    /// The requested oracle is not available or not responding.
+    /// The oracle is unavailable or does not advertise the required capability.
     OracleUnavailable = 200,
     /// The oracle address is not registered in the registry.
     InvalidOracleConfig = 201,
@@ -86,6 +92,8 @@ pub enum Error {
     OracleCallbackReplayDetected = 213,
     /// The oracle callback arrived after its deadline.
     OracleCallbackTimeout = 214,
+    /// The contract has already been initialized.
+    AlreadyInitialized = 215,
     // ===== CAPABILITIES ERRORS (220-229) =====
     /// The requested capability is not supported by this contract version.
     CapabilityNotSupported = 220,
@@ -116,6 +124,11 @@ fn same_outcomes(env: &Env, left: &Vec<u32>, right: &Vec<u32>) -> bool {
     right.iter().all(|outcome| outcomes.contains_key(outcome))
 }
 
+/// One year of ledgers at an average ledger close time of five seconds.
+const MARKET_RESULT_TTL_LEDGERS: u32 = 6_307_200;
+/// Renew market result entries when fewer than seven days remain.
+const MARKET_RESULT_TTL_BUMP_THRESHOLD: u32 = 120_960;
+
 /// Bump the TTL of the oracle list on hot storage access without writing data.
 fn bump_registry_ttl(env: &Env) {
     if env.storage().persistent().has(&DataKey::OracleList) {
@@ -136,6 +149,22 @@ fn load_oracle_list(env: &Env) -> Vec<Address> {
         .unwrap_or_else(|| Vec::new(env))
 }
 
+fn max_price_staleness_seconds(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .extend_ttl(REGISTRY_TTL_BUMP_THRESHOLD, REGISTRY_TTL_BUMP_TO);
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxPriceStalenessSeconds)
+        .unwrap_or(MAX_PRICE_STALENESS_SECONDS)
+}
+
+fn oracle_is_live(env: &Env, oracle: &Address) -> bool {
+    let live: Option<bool> =
+        env.invoke_contract(oracle, &symbol_short!("is_live"), soroban_sdk::vec![env]);
+    live.unwrap_or(false)
+}
+
 /// Persist the oracle list and bump the entry's TTL.
 fn save_oracle_list(env: &Env, list: &Vec<Address>) {
     env.storage().persistent().set(&DataKey::OracleList, list);
@@ -146,11 +175,39 @@ fn save_oracle_list(env: &Env, list: &Vec<Address>) {
     );
 }
 
+fn bump_market_result_ttl(env: &Env, key: &DataKey) {
+    env.storage().persistent().extend_ttl(
+        key,
+        MARKET_RESULT_TTL_BUMP_THRESHOLD,
+        MARKET_RESULT_TTL_LEDGERS,
+    );
+}
+
 #[contract]
 pub struct OraclesContract;
 
 #[contractimpl]
 impl OraclesContract {
+    /// Configure the maximum accepted price age.
+    ///
+    /// Requires `admin` authorization and can only be called once. Until
+    /// initialized, the contract uses the default one-hour threshold.
+    pub fn initialize(env: Env, admin: Address, max_staleness_seconds: u64) -> Result<(), Error> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(Error::AlreadyInitialized);
+        }
+
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxPriceStalenessSeconds, &max_staleness_seconds);
+        env.storage()
+            .instance()
+            .extend_ttl(REGISTRY_TTL_BUMP_THRESHOLD, REGISTRY_TTL_BUMP_TO);
+        Ok(())
+    }
+
     /// Return a bitmap of features supported by this contract build.
     pub fn capabilities(_env: Env) -> u64 {
         views::capabilities()
@@ -166,17 +223,63 @@ impl OraclesContract {
         load_oracle_list(&env)
     }
 
+    /// Store a market outcome for `oracle_address`.
+    ///
+    /// Requires authorization from `oracle_address`. The persistent result
+    /// entry is given a one-year TTL.
+    pub fn submit_market_result(
+        env: Env,
+        market_id: Symbol,
+        oracle_address: Address,
+        result: String,
+    ) {
+        oracle_address.require_auth();
+
+        let key = DataKey::MarketResult(market_id, oracle_address);
+        env.storage().persistent().set(&key, &result);
+        env.storage().persistent().extend_ttl(
+            &key,
+            MARKET_RESULT_TTL_LEDGERS,
+            MARKET_RESULT_TTL_LEDGERS,
+        );
+    }
+
+    /// Return a stored market outcome, renewing its TTL when fewer than seven
+    /// days remain.
+    pub fn get_result(env: Env, market_id: Symbol, oracle_address: Address) -> Option<String> {
+        let key = DataKey::MarketResult(market_id, oracle_address);
+        let result = env.storage().persistent().get(&key);
+        if result.is_some() {
+            bump_market_result_ttl(&env, &key);
+        }
+        result
+    }
+
     /// Register `oracle` in the registry.
     ///
-    /// Requires `admin` authorization.
-    pub fn add_oracle(env: Env, admin: Address, oracle: Address) {
+    /// Requires `admin` authorization and the oracle's `capabilities()` bitmap
+    /// to include `CapabilityFlag::GET_PRICE`.
+    pub fn add_oracle(env: Env, admin: Address, oracle: Address) -> Result<(), Error> {
         admin.require_auth();
+
+        let capabilities = env.try_invoke_contract::<u64, soroban_sdk::Error>(
+            &oracle,
+            &symbol_short!("capabilities"),
+            Vec::new(&env),
+        );
+        if !matches!(
+            capabilities,
+            Ok(Ok(caps)) if caps & CapabilityFlag::GET_PRICE != 0
+        ) {
+            return Err(Error::OracleUnavailable);
+        }
 
         let mut list = load_oracle_list(&env);
         if !list.contains(&oracle) {
             list.push_back(oracle);
         }
         save_oracle_list(&env, &list);
+        Ok(())
     }
 
     /// Remove `oracle` from the registry.
@@ -210,6 +313,48 @@ impl OraclesContract {
         price.ok_or(Error::OracleUnavailable)
     }
 
+    /// Fetch prices from every registered oracle and return their median.
+    ///
+    /// Each registered oracle contributes one value, including duplicate
+    /// prices. An empty registry returns `OracleNoConsensus`; if any oracle
+    /// cannot provide a price, the operation returns `OracleUnavailable`.
+    pub fn get_median_price(env: Env, feed_id: String) -> Result<i128, Error> {
+        let list = load_oracle_list(&env);
+        if list.is_empty() {
+            return Err(Error::OracleNoConsensus);
+        }
+
+        let mut prices = alloc::vec::Vec::new();
+        for oracle in list.iter() {
+            let price: Option<i128> = env.invoke_contract(
+                &oracle,
+                &symbol_short!("get_price"),
+                soroban_sdk::vec![&env, feed_id.clone().into_val(&env)],
+            );
+            prices.push(price.ok_or(Error::OracleUnavailable)?);
+        }
+
+        prices.sort_unstable();
+        let middle = prices.len() / 2;
+        if prices.len() % 2 == 1 {
+            Ok(prices[middle])
+        } else {
+            let lower = prices[middle - 1];
+            let upper = prices[middle];
+            let median = if (lower < 0) != (upper < 0) {
+                (lower + upper) / 2
+            } else {
+                let midpoint = lower + (upper - lower) / 2;
+                if lower < 0 && lower % 2 != upper % 2 {
+                    midpoint + 1
+                } else {
+                    midpoint
+                }
+            };
+            Ok(median)
+        }
+    }
+
     /// Fetch full price data from a registered oracle, falling back to its
     /// raw price entrypoint when extended data is unavailable.
     pub fn get_price_data(
@@ -230,7 +375,7 @@ impl OraclesContract {
         if let Some(data) = full {
             let now = env.ledger().timestamp();
             if now > data.publish_time
-                && now.saturating_sub(data.publish_time) > MAX_PRICE_STALENESS_SECONDS
+                && now.saturating_sub(data.publish_time) > max_price_staleness_seconds(&env)
             {
                 return Err(Error::OracleStale);
             }
@@ -248,21 +393,41 @@ impl OraclesContract {
         }
     }
 
-    /// Check whether a registered oracle reports itself as live.
-    pub fn is_oracle_healthy(env: Env, oracle: Address) -> Result<bool, Error> {
+    /// Check whether a registered oracle is live and returns fresh price data.
+    pub fn is_oracle_healthy(
+        env: Env,
+        oracle: Address,
+        feed_id: String,
+    ) -> Result<bool, Error> {
         let list = load_oracle_list(&env);
         if !list.contains(&oracle) {
             return Err(Error::InvalidOracleConfig);
         }
 
-        let live: Option<bool> =
-            env.invoke_contract(&oracle, &symbol_short!("is_live"), soroban_sdk::vec![&env]);
-        Ok(live.unwrap_or(false))
+        if !oracle_is_live(&env, &oracle) {
+            return Ok(false);
+        }
+
+        let price_data: Option<OraclePriceData> = env.invoke_contract(
+            &oracle,
+            &symbol_short!("get_pdata"),
+            soroban_sdk::vec![&env, feed_id.into_val(&env)],
+        );
+        let Some(price_data) = price_data else {
+            return Ok(false);
+        };
+
+        let now = env.ledger().timestamp();
+        Ok(now.saturating_sub(price_data.publish_time) <= max_price_staleness_seconds(&env))
     }
 
     /// Check provider liveness and verify that a specific feed returns fresh, valid price data.
     pub fn check_oracle_health(env: Env, oracle: Address, feed_id: String) -> Result<(), Error> {
-        if !Self::is_oracle_healthy(env.clone(), oracle.clone())? {
+        let list = load_oracle_list(&env);
+        if !list.contains(&oracle) {
+            return Err(Error::InvalidOracleConfig);
+        }
+        if !oracle_is_live(&env, &oracle) {
             return Err(Error::OracleUnavailable);
         }
 

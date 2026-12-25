@@ -5,7 +5,7 @@ use soroban_sdk::{
     Address, Env, Symbol, Vec,
 };
 
-use allowlist::{AllowlistContract, AllowlistContractClient, AllowlistError};
+use allowlist::{AllowlistContract, AllowlistContractClient, AllowlistError, MAX_BATCH_SIZE};
 
 fn setup_test() -> (Env, TestSetup) {
     let env = Env::default();
@@ -226,6 +226,111 @@ fn test_batch_add_addresses() {
 }
 
 #[test]
+fn test_batch_mutations_enforce_size_limit_at_boundary() {
+    let (env, setup) = setup_test();
+    let list_id = Symbol::new(&env, "bounded_batch");
+    setup.client.create_allowlist(&setup.admin, &list_id);
+
+    let mut max_batch = Vec::new(&env);
+    for _ in 0..MAX_BATCH_SIZE {
+        max_batch.push_back(setup.user1.clone());
+    }
+    setup.client.add_addresses(&setup.admin, &list_id, &max_batch);
+    assert_eq!(setup.client.get_allowlist(&list_id).len(), 1);
+
+    let mut oversized_batch = Vec::new(&env);
+    for _ in 0..=MAX_BATCH_SIZE {
+        oversized_batch.push_back(setup.user2.clone());
+    }
+    assert_eq!(
+        setup
+            .client
+            .try_add_addresses(&setup.admin, &list_id, &oversized_batch),
+        Ok(Err(AllowlistError::InvalidInput))
+    );
+    assert_eq!(setup.client.get_allowlist(&list_id).len(), 1);
+
+    setup
+        .client
+        .remove_addresses(&setup.admin, &list_id, &max_batch);
+    assert_eq!(setup.client.get_allowlist(&list_id).len(), 0);
+    assert_eq!(
+        setup
+            .client
+            .try_remove_addresses(&setup.admin, &list_id, &oversized_batch),
+        Ok(Err(AllowlistError::InvalidInput))
+    );
+}
+
+#[test]
+fn test_export_and_paginate_allowlist() {
+    let (env, setup) = setup_test();
+    let list_id = Symbol::new(&env, "exported");
+    setup.client.create_allowlist(&setup.admin, &list_id);
+    let addresses = soroban_sdk::vec![
+        &env,
+        setup.user1.clone(),
+        setup.user2.clone(),
+        setup.user3.clone()
+    ];
+    setup
+        .client
+        .add_addresses(&setup.admin, &list_id, &addresses);
+
+    assert_eq!(setup.client.export_allowlist(&list_id), addresses);
+    assert_eq!(
+        setup.client.get_allowlist_page(&list_id, 1, 2),
+        soroban_sdk::vec![&env, setup.user2.clone(), setup.user3.clone()]
+    );
+    assert_eq!(
+        setup.client.get_allowlist_page(&list_id, 3, 2),
+        Vec::new(&env)
+    );
+    assert_eq!(
+        setup
+            .client
+            .try_get_allowlist_page(&list_id, 0, 0),
+        Ok(Err(AllowlistError::InvalidInput))
+    );
+    assert_eq!(
+        setup
+            .client
+            .try_get_allowlist_page(&list_id, 0, MAX_BATCH_SIZE + 1),
+        Ok(Err(AllowlistError::InvalidInput))
+    );
+}
+
+#[test]
+fn test_allowlist_ttl_is_renewed_after_read() {
+    let (env, setup) = setup_test();
+    let list_id = Symbol::new(&env, "read_ttl");
+    setup.client.create_allowlist(&setup.admin, &list_id);
+    setup.client.add_address(&setup.admin, &list_id, &setup.user1);
+    let key = (Symbol::new(&env, "Allowlist"), list_id.clone());
+
+    env.ledger().set(LedgerInfo {
+        timestamp: 1735689600,
+        protocol_version: 20,
+        sequence_number: 500_000,
+        network_id: [0; 32],
+        base_reserve: 10,
+        min_temp_entry_ttl: 1,
+        min_persistent_entry_ttl: 1,
+        max_entry_ttl: 518_400,
+    });
+    let ttl_before = env.as_contract(&setup.contract_id, || {
+        env.storage().persistent().get_ttl(&key)
+    });
+    assert!(ttl_before < 100_000);
+
+    assert_eq!(setup.client.get_allowlist(&list_id).len(), 1);
+    let ttl_after = env.as_contract(&setup.contract_id, || {
+        env.storage().persistent().get_ttl(&key)
+    });
+    assert_eq!(ttl_after, 518_400);
+}
+
+#[test]
 fn test_batch_add_is_idempotent() {
     let (env, setup) = setup_test();
     let list_id = Symbol::new(&env, "team");
@@ -342,6 +447,44 @@ fn test_delete_nonexistent_allowlist() {
     assert_eq!(result, Ok(Err(AllowlistError::AllowlistNotFound)));
 }
 
+#[test]
+fn test_is_allowed_distinguishes_expired_from_missing_allowlist() {
+    let (env, setup) = setup_test();
+    let list_id = Symbol::new(&env, "expired");
+    setup.client.create_allowlist(&setup.admin, &list_id);
+    setup.client.add_address(&setup.admin, &list_id, &setup.user1);
+
+    env.ledger().set(LedgerInfo {
+        timestamp: 1735689600,
+        protocol_version: 20,
+        sequence_number: 500_000,
+        network_id: [0; 32],
+        base_reserve: 10,
+        min_temp_entry_ttl: 1,
+        min_persistent_entry_ttl: 1,
+        max_entry_ttl: 518_400,
+    });
+    assert!(setup.client.list_allowlists().contains(&list_id));
+
+    env.ledger().set(LedgerInfo {
+        timestamp: 1735689600,
+        protocol_version: 20,
+        sequence_number: 518_500,
+        network_id: [0; 32],
+        base_reserve: 10,
+        min_temp_entry_ttl: 1,
+        min_persistent_entry_ttl: 1,
+        max_entry_ttl: 518_400,
+    });
+
+    let expired = setup.client.try_is_allowed(&list_id, &setup.user1);
+    assert_eq!(expired, Ok(Err(AllowlistError::AllowlistExpired)));
+
+    let unknown_id = Symbol::new(&env, "unknown");
+    let missing = setup.client.try_is_allowed(&unknown_id, &setup.user1);
+    assert_eq!(missing, Ok(Err(AllowlistError::AllowlistNotFound)));
+}
+
 // ===== Ownership transfer tests =====
 
 #[test]
@@ -367,16 +510,35 @@ fn test_transfer_ownership_rejects_same_admin() {
 fn test_new_admin_can_manage_allowlists() {
     let (env, setup) = setup_test();
     let new_admin = Address::generate(&env);
+    let list_id = Symbol::new(&env, "existing_list");
+
+    setup
+        .client
+        .create_allowlist(&setup.admin, &list_id);
+    setup
+        .client
+        .add_address(&setup.admin, &list_id, &setup.user1);
 
     setup.client.transfer_ownership(&setup.admin, &new_admin);
 
-    let list_id = Symbol::new(&env, "new_list");
-    let result = setup.client.try_create_allowlist(&new_admin, &list_id);
-    assert!(result.is_ok());
+    let new_admin_result = setup
+        .client
+        .try_add_address(&new_admin, &list_id, &setup.user2);
+    assert_eq!(new_admin_result, Ok(Ok(())));
 
-    // Old admin should no longer be able to manage
-    let result2 = setup.client.try_create_allowlist(&setup.admin, &list_id);
-    assert!(result2.is_err());
+    let old_admin_result = setup
+        .client
+        .try_add_address(&setup.admin, &list_id, &setup.user3);
+    assert_eq!(
+        old_admin_result,
+        Ok(Err(AllowlistError::Unauthorized))
+    );
+
+    let all = setup.client.get_allowlist(&list_id);
+    assert_eq!(all.len(), 2);
+    assert!(setup.client.is_allowed(&list_id, &setup.user1));
+    assert!(setup.client.is_allowed(&list_id, &setup.user2));
+    assert!(!setup.client.is_allowed(&list_id, &setup.user3));
 }
 
 // ===== Version and utility tests =====

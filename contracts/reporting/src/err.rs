@@ -29,4 +29,6 @@ pub enum ReportingError {
     DisputeNotFound = 8,
     /// The new owner address is invalid.
     InvalidNewOwner = 9,
+    /// Pagination parameters are invalid.
+    InvalidPagination = 10,
 }

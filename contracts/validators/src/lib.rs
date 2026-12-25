@@ -1,6 +1,6 @@
 //! Validators contract — NatSpec-style rustdoc on every public entrypoint.
 //!
-//! Provides an on-chain validator registry for the Predictify prediction-market
+//! Provides an on-chain validator registry for the Hermes prediction-market
 //! platform.  Validators stake tokens to participate in outcome resolution; the
 //! admin controls registration policy and can pause the subsystem in an
 //! emergency.
@@ -40,16 +40,25 @@
 #![no_std]
 
 mod errors;
+mod events;
 mod types;
 
 pub use errors::ValidatorError;
+pub use events::{
+    ValidatorEvent, TOPIC_ACTIVE_UPDATED, TOPIC_OWNERSHIP_TRANSFERRED, TOPIC_PAUSED,
+    TOPIC_ROUND_ENDED, TOPIC_ROUND_STARTED, TOPIC_SCORE_UPDATED, TOPIC_STAKE_LIMITS_UPDATED,
+    TOPIC_STAKE_UPDATED, TOPIC_UNPAUSED, TOPIC_VALIDATOR_DEREGISTERED,
+    TOPIC_VALIDATOR_INITIALIZED, TOPIC_VALIDATOR_REGISTERED,
+};
 pub use types::{DataKey, ValidatorInfo};
 
 use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, Vec};
 
+use crate::events::{next_nonce, publish};
+
 /// The Validators contract.
 ///
-/// Register, manage, and query on-chain validators for the Predictify platform.
+/// Register, manage, and query on-chain validators for the Hermes platform.
 #[contract]
 pub struct ValidatorsContract;
 
@@ -100,6 +109,7 @@ impl ValidatorsContract {
             return Err(ValidatorError::InvalidConfig);
         }
 
+        let nonce = next_nonce(&env)?;
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Initialized, &true);
         env.storage()
@@ -113,6 +123,14 @@ impl ValidatorsContract {
             .set(&DataKey::ValidatorList, &Vec::<Address>::new(&env));
         env.storage().instance().set(&DataKey::MinStake, &min_stake);
         env.storage().instance().set(&DataKey::MaxStake, &max_stake);
+        publish(
+            &env,
+            TOPIC_VALIDATOR_INITIALIZED,
+            &admin,
+            min_stake,
+            None,
+            nonce,
+        );
 
         Ok(())
     }
@@ -194,6 +212,7 @@ impl ValidatorsContract {
         let new_count = count
             .checked_add(1)
             .ok_or(ValidatorError::Overflow)?;
+        let nonce = next_nonce(&env)?;
 
         let info = ValidatorInfo {
             address: validator.clone(),
@@ -218,6 +237,14 @@ impl ValidatorsContract {
         env.storage()
             .persistent()
             .set(&DataKey::ValidatorCount, &new_count);
+        publish(
+            &env,
+            TOPIC_VALIDATOR_REGISTERED,
+            &info.address,
+            stake,
+            None,
+            nonce,
+        );
 
         Ok(())
     }
@@ -264,6 +291,7 @@ impl ValidatorsContract {
         if Self::has_active_round(&env, &validator) {
             return Err(ValidatorError::ValidatorInActiveRound);
         }
+        let nonce = next_nonce(&env)?;
 
         env.storage().persistent().remove(&key);
 
@@ -287,9 +315,18 @@ impl ValidatorsContract {
             .persistent()
             .get(&DataKey::ValidatorCount)
             .unwrap_or(1);
+        let new_count = count.saturating_sub(1);
         env.storage()
             .persistent()
-            .set(&DataKey::ValidatorCount, &count.saturating_sub(1));
+            .set(&DataKey::ValidatorCount, &new_count);
+        publish(
+            &env,
+            TOPIC_VALIDATOR_DEREGISTERED,
+            &validator,
+            i128::from(new_count),
+            None,
+            nonce,
+        );
 
         Ok(())
     }
@@ -321,9 +358,18 @@ impl ValidatorsContract {
             return Err(ValidatorError::ValidatorNotFound);
         }
 
+        let nonce = next_nonce(&env)?;
         env.storage()
             .persistent()
             .set(&DataKey::ActiveRound(validator), &true);
+        publish(
+            &env,
+            TOPIC_ROUND_STARTED,
+            &validator,
+            1,
+            None,
+            nonce,
+        );
         Ok(())
     }
 
@@ -344,9 +390,18 @@ impl ValidatorsContract {
 
         Self::assert_initialized(&env)?;
         Self::assert_is_admin(&env, &admin)?;
+        let nonce = next_nonce(&env)?;
         env.storage()
             .persistent()
             .remove(&DataKey::ActiveRound(validator));
+        publish(
+            &env,
+            TOPIC_ROUND_ENDED,
+            &validator,
+            0,
+            None,
+            nonce,
+        );
         Ok(())
     }
 
@@ -412,8 +467,17 @@ impl ValidatorsContract {
             .get(&key)
             .ok_or(ValidatorError::ValidatorNotFound)?;
 
+        let nonce = next_nonce(&env)?;
         info.stake = new_stake;
         env.storage().persistent().set(&key, &info);
+        publish(
+            &env,
+            TOPIC_STAKE_UPDATED,
+            &info.address,
+            new_stake,
+            None,
+            nonce,
+        );
 
         Ok(())
     }
@@ -466,8 +530,17 @@ impl ValidatorsContract {
             .get(&key)
             .ok_or(ValidatorError::ValidatorNotFound)?;
 
+        let nonce = next_nonce(&env)?;
         info.active = is_active;
         env.storage().persistent().set(&key, &info);
+        publish(
+            &env,
+            TOPIC_ACTIVE_UPDATED,
+            &info.address,
+            if is_active { 1 } else { 0 },
+            None,
+            nonce,
+        );
 
         Ok(())
     }
@@ -515,8 +588,17 @@ impl ValidatorsContract {
             .get(&key)
             .ok_or(ValidatorError::ValidatorNotFound)?;
 
+        let nonce = next_nonce(&env)?;
         info.score = new_score;
         env.storage().persistent().set(&key, &info);
+        publish(
+            &env,
+            TOPIC_SCORE_UPDATED,
+            &info.address,
+            new_score,
+            None,
+            nonce,
+        );
 
         Ok(())
     }
@@ -563,8 +645,17 @@ impl ValidatorsContract {
             return Err(ValidatorError::InvalidConfig);
         }
 
+        let nonce = next_nonce(&env)?;
         env.storage().instance().set(&DataKey::MinStake, &min_stake);
         env.storage().instance().set(&DataKey::MaxStake, &max_stake);
+        publish(
+            &env,
+            TOPIC_STAKE_LIMITS_UPDATED,
+            &admin,
+            min_stake,
+            None,
+            nonce,
+        );
 
         Ok(())
     }
@@ -602,9 +693,11 @@ impl ValidatorsContract {
         Self::assert_initialized(&env)?;
         Self::assert_is_admin(&env, &admin)?;
 
+        let nonce = next_nonce(&env)?;
         env.storage()
             .instance()
             .set(&DataKey::ValidatorsPaused, &true);
+        publish(&env, TOPIC_PAUSED, &admin, 1, None, nonce);
 
         Ok(())
     }
@@ -636,9 +729,11 @@ impl ValidatorsContract {
         Self::assert_initialized(&env)?;
         Self::assert_is_admin(&env, &admin)?;
 
+        let nonce = next_nonce(&env)?;
         env.storage()
             .instance()
             .set(&DataKey::ValidatorsPaused, &false);
+        publish(&env, TOPIC_UNPAUSED, &admin, 0, None, nonce);
 
         Ok(())
     }
@@ -687,7 +782,16 @@ impl ValidatorsContract {
             return Err(ValidatorError::InvalidNewOwner);
         }
 
+        let nonce = next_nonce(&env)?;
         env.storage().instance().set(&DataKey::Admin, &new_owner);
+        publish(
+            &env,
+            TOPIC_OWNERSHIP_TRANSFERRED,
+            &admin,
+            0,
+            Some(new_owner),
+            nonce,
+        );
 
         Ok(())
     }
